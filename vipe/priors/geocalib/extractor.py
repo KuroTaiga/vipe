@@ -5,6 +5,7 @@
 """Simple interface for GeoCalib model."""
 
 from pathlib import Path
+import shutil
 from typing import Dict, Optional
 
 import torch
@@ -15,6 +16,13 @@ from torch.nn.functional import interpolate
 from .camera import BaseCamera
 from .geocalib import GeoCalib as Model
 from .utils import ImagePreprocessor, load_image
+
+
+def _find_repo_root() -> Path:
+    for parent in Path(__file__).resolve().parents:
+        if (parent / "README.md").is_file() and (parent / "lyra_2").is_dir():
+            return parent
+    return Path.cwd()
 
 
 class GeoCalib(nn.Module):
@@ -33,10 +41,16 @@ class GeoCalib(nn.Module):
         if weights in {"pinhole", "distorted"}:
             url = f"https://github.com/cvg/GeoCalib/releases/download/v1.0/geocalib-{weights}.tar"
 
-            # load checkpoint
-            model_dir = f"{torch.hub.get_dir()}/geocalib"
+            # Prefer repo-local checkpoints over torch.hub cache.
+            model_dir_path = _find_repo_root() / "checkpoints" / "vipe" / "geocalib"
+            legacy_path = Path(torch.hub.get_dir()) / "geocalib" / f"{weights}.tar"
+            local_path = model_dir_path / f"{weights}.tar"
+            if not local_path.exists() and legacy_path.exists():
+                model_dir_path.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(legacy_path, local_path)
+
             state_dict = torch.hub.load_state_dict_from_url(
-                url, model_dir, map_location="cpu", file_name=f"{weights}.tar"
+                url, str(model_dir_path), map_location="cpu", file_name=f"{weights}.tar"
             )
         elif Path(weights).exists():
             state_dict = torch.load(weights, map_location="cpu")

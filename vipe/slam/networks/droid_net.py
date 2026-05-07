@@ -19,7 +19,9 @@
 # -------------------------------------------------------------------------------------------------
 
 from collections import OrderedDict
+import os
 from pathlib import Path
+import shutil
 
 import torch
 import torch.nn as nn
@@ -27,6 +29,55 @@ import torch.nn.functional as F
 
 from vipe.ext import droid_net_ext
 from vipe.ext.scatter import scatter_mean
+
+
+def _find_repo_root() -> Path:
+    for parent in Path(__file__).resolve().parents:
+        if (parent / "README.md").is_file() and (parent / "lyra_2").is_dir():
+            return parent
+    return Path.cwd()
+
+
+def _default_droid_ckpt_path() -> Path:
+    override = os.environ.get("VIPE_DROID_CKPT")
+    if override:
+        return Path(override).expanduser()
+    return _find_repo_root() / "checkpoints" / "vipe" / "droid.pth"
+
+
+def _download_droid_weights(ckpt_path: Path) -> None:
+    import inspect
+
+    import gdown
+
+    file_id = "1PpqVt1H4maBa_GbPJp4NwxRsd9jk-elh"
+    uc_url = f"https://drive.google.com/uc?id={file_id}"
+    view_url = f"https://drive.google.com/file/d/{file_id}/view"
+    download_params = inspect.signature(gdown.download).parameters
+    attempts = []
+
+    if "id" in download_params:
+        attempts.append(("Google Drive file id", lambda: gdown.download(id=file_id, output=str(ckpt_path))))
+    attempts.append(("Google Drive uc URL", lambda: gdown.download(uc_url, output=str(ckpt_path))))
+    if "fuzzy" in download_params:
+        attempts.append(("Google Drive shared URL", lambda: gdown.download(view_url, output=str(ckpt_path), fuzzy=True)))
+
+    errors = []
+    for label, download in attempts:
+        try:
+            if ckpt_path.exists():
+                ckpt_path.unlink()
+            result = download()
+            if result and ckpt_path.exists() and ckpt_path.stat().st_size > 1_000_000:
+                return
+            errors.append(f"{label}: download produced no usable checkpoint")
+        except Exception as exc:
+            errors.append(f"{label}: {exc}")
+
+    raise RuntimeError(
+        f"Failed to download Droid-SLAM weights to {ckpt_path}. "
+        + " | ".join(errors)
+    )
 
 
 class CorrSampler(torch.autograd.Function):
@@ -528,17 +579,20 @@ class DroidNet(nn.Module):
 
     def load_weights(self):
         """load trained model weights"""
-        import gdown
+        # Prefer a repo-local checkpoint so the dependency is reproducible across
+        # users and containers; keep torch.hub cache only as a compatibility source.
+        ckpt_path = _default_droid_ckpt_path()
+        legacy_cache_path = Path(torch.hub.get_dir()) / "droid_slam" / "droid.pth"
+        if not ckpt_path.exists() and legacy_cache_path.exists():
+            ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(legacy_cache_path, ckpt_path)
 
-        # Download ckpt if needed.
-        ckpt_path = Path(torch.hub.get_dir()) / "droid_slam" / "droid.pth"
         if not ckpt_path.exists():
             ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-            gdown.download(
-                "https://drive.google.com/file/d/1PpqVt1H4maBa_GbPJp4NwxRsd9jk-elh/view",
-                output=str(ckpt_path),
-                fuzzy=True,
-            )
+            _download_droid_weights(ckpt_path)
+
+            if not ckpt_path.exists():
+                raise RuntimeError(f"Failed to download Droid-SLAM weights to {ckpt_path}")
 
         state_dict = OrderedDict(
             [(k.replace("module.", ""), v) for (k, v) in torch.load(ckpt_path, weights_only=True).items()]
